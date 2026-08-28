@@ -31,6 +31,7 @@ use crate::{
     routing::RouterRequest,
 };
 
+mod acl;
 mod netty;
 mod proto;
 mod routing;
@@ -301,6 +302,31 @@ async fn try_handle_minecraft(
     let Some(address) = handshake.normalized_address() else {
         return politely_disconnect(connection, handshake).await;
     };
+    // For login connections, read Login Start and check ACL before routing
+    let login_packet = if matches!(handshake.next_state, netty::HandshakeType::Login) {
+        let packet = netty::read_packet(&mut connection, 512).await?;
+        let mut slice = packet.as_slice();
+        let id = slice.read_varint()?;
+        if id != 0 {
+            return Err(eyre!("Expected Login Start(0x00), got {:#04x}", id));
+        }
+        let username = slice.read_string()?;
+        if matches!(acl::check(&username), acl::Verdict::Deny) {
+            warn!("ACL denied player {username} from {peer}");
+            let mut buf = vec![];
+            buf.write_varint(0).await?;
+            buf.write_string(include_str!("./disconnect_response_acl.json"))
+                .await?;
+            connection.write_varint(buf.len() as i32).await?;
+            connection.write_all(&buf).await?;
+            return Ok(());
+        }
+        info!("ACL allowed player {username} from {peer}");
+        Some(packet)
+    } else {
+        None
+    };
+
     let (mut send_host, mut recv_host) =
         match routing_table.route_limited(&address, peer.ip()).await {
             Ok(val) => val,
@@ -313,6 +339,11 @@ async fn try_handle_minecraft(
             }
         };
     handshake.send(&mut send_host).await?;
+    // Forward the Login Start packet we already consumed
+    if let Some(packet) = login_packet {
+        send_host.write_varint(packet.len() as i32).await?;
+        send_host.write_all(&packet).await?;
+    }
     let (mut recv_client, mut send_client) = connection.split();
     tokio::select! {
         _ = tokio::io::copy(&mut recv_client, &mut send_host) => (),
