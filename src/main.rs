@@ -311,15 +311,9 @@ async fn try_handle_minecraft(
             return Err(eyre!("Expected Login Start(0x00), got {:#04x}", id));
         }
         let username = slice.read_string()?;
-        if matches!(acl::check(&username), acl::Verdict::Deny) {
+        if matches!(acl::check(&username).await, acl::Verdict::Deny) {
             warn!("ACL denied player {username} from {peer}");
-            let mut buf = vec![];
-            buf.write_varint(0).await?;
-            buf.write_string(include_str!("./disconnect_response_acl.json"))
-                .await?;
-            connection.write_varint(buf.len() as i32).await?;
-            connection.write_all(&buf).await?;
-            return Ok(());
+            return send_login_disconnect(&mut connection, include_str!("./disconnect_response_acl.json")).await;
         }
         info!("ACL allowed player {username} from {peer}");
         Some(packet)
@@ -330,8 +324,15 @@ async fn try_handle_minecraft(
     let (mut send_host, mut recv_host) =
         match routing_table.route_limited(&address, peer.ip()).await {
             Ok(val) => val,
+            Err(RoutingError::InvalidDomain) if login_packet.is_some() => {
+                return send_login_disconnect(&mut connection, include_str!("./disconnect_response.json")).await;
+            }
             Err(RoutingError::InvalidDomain) => {
                 return politely_disconnect(connection, handshake).await;
+            }
+            Err(RoutingError::RateLimited) if login_packet.is_some() => {
+                warn!("Connection from {} has been rate limited!", peer);
+                return send_login_disconnect(&mut connection, include_str!("./disconnect_response_rate.json")).await;
             }
             Err(RoutingError::RateLimited) => {
                 warn!("Connection from {} has been rate limited!", peer);
@@ -354,6 +355,15 @@ async fn try_handle_minecraft(
     _ = recv_host.stop(0u32.into());
     _ = send_host.stopped().await;
     info!("Minecraft client disconnected from: {}", peer);
+    Ok(())
+}
+
+async fn send_login_disconnect(connection: &mut TcpStream, json: &str) -> eyre::Result<()> {
+    let mut buf = vec![];
+    buf.write_varint(0).await?;
+    buf.write_string(json).await?;
+    connection.write_varint(buf.len() as i32).await?;
+    connection.write_all(&buf).await?;
     Ok(())
 }
 
